@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Literal, Optional, TypedDict
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 from langgraph.graph import END, START, StateGraph
 
+from app.core.config import get_settings
 from app.core.logging import get_logger
 from app.rag.citations import build_citations_from_chunks, format_context_for_prompt
 from app.rag.vector_store import vector_store_service
@@ -14,6 +15,15 @@ logger = get_logger(__name__)
 
 MAX_RETRIEVAL_RETRIES = 2
 MAX_HALLUCINATION_REGENS = 1
+_PRONOUN_OR_FOLLOWUP_RE = re.compile(
+    r"\b(it|its|they|them|their|theirs|this|that|these|those|he|him|his|she|her|hers|former|latter|above|previous)\b",
+    re.IGNORECASE,
+)
+
+
+def _fast_helper_model(state: "AgentRAGState") -> Optional[str]:
+    """Use the configured fast lightweight model for classification/grading nodes."""
+    return get_settings().OPENROUTER_FAST_MODEL or state.get("model")
 
 
 class AgentRAGState(TypedDict):
@@ -81,20 +91,76 @@ def _format_history_snippet(chat_history: List[Dict[str, str]], limit: int = 6) 
     return "\n".join(lines)
 
 
+_SUMMARY_QUERY_RE = re.compile(
+    r"\b(summary|summarize|summarise|overview|tl;?dr|key\s+findings|main\s+points|takeaways)\b",
+    re.IGNORECASE,
+)
+_COMPARE_QUERY_RE = re.compile(
+    r"\b(compare|comparison|difference|differences|versus|vs\.?)\b",
+    re.IGNORECASE,
+)
+_GREETING_QUERY_RE = re.compile(
+    r"^\s*(hi|hello|hey|good\s+(morning|afternoon|evening)|thanks|thank\s+you)\s*[!.]*\s*$",
+    re.IGNORECASE,
+)
+
+
 async def node_query_analyzer(state: AgentRAGState) -> Dict[str, Any]:
     """NODE 1: Analyze user query intent, retrieval requirement, and ambiguity."""
     trace = list(state.get("node_trace", [])) + ["query_analyzer"]
+    raw_query = state["query"].strip()
+
+    # Fast deterministic classification for clear greetings, summaries, and comparisons
+    if _GREETING_QUERY_RE.match(raw_query):
+        return {
+            "requires_retrieval": False,
+            "intent": "general",
+            "needs_clarification": False,
+            "clarification_question": "",
+            "node_trace": trace,
+        }
+
+    if _SUMMARY_QUERY_RE.search(raw_query):
+        return {
+            "requires_retrieval": True,
+            "intent": "summarization",
+            "needs_clarification": False,
+            "clarification_question": "",
+            "node_trace": trace,
+        }
+
+    if _COMPARE_QUERY_RE.search(raw_query):
+        return {
+            "requires_retrieval": True,
+            "intent": "comparison",
+            "needs_clarification": False,
+            "clarification_question": "",
+            "node_trace": trace,
+        }
+
     history_text = _format_history_snippet(state.get("chat_history", []))
+    scope_desc = (
+        f"Specific document IDs selected: {state.get('document_ids')}"
+        if state.get("document_ids")
+        else (
+            f"Knowledge Base ID selected: {state.get('knowledge_base_id')}"
+            if state.get("knowledge_base_id") is not None
+            else "All user uploaded documents in workspace"
+        )
+    )
 
     prompt = (
         "Analyze the user's request for a document intelligence assistant.\n"
+        "IMPORTANT: The user ALREADY has uploaded/selected documents in their active workspace scope below. "
+        "NEVER set needs_clarification=true just because the user did not repeat a filename in their question.\n"
         "Respond with ONLY a valid JSON object containing:\n"
-        '  "requires_retrieval": boolean (true unless pure greeting/small-talk or completely impossible without clarification),\n'
+        '  "requires_retrieval": boolean (true for any document question, summary, or fact lookup; false only for greetings/small-talk),\n'
         '  "intent": one of "qa", "summarization", "comparison", "clarification", "general",\n'
-        '  "needs_clarification": boolean (true ONLY if the query is too vague to search even with chat history),\n'
+        '  "needs_clarification": boolean (true ONLY if the query is completely meaningless even against uploaded documents),\n'
         '  "clarification_question": string (short clarifying question if needs_clarification is true, else "")\n\n'
+        f"Active Document Scope: {scope_desc}\n"
         f"Recent Conversation History:\n{history_text}\n\n"
-        f"Current User Query: {state['query']}"
+        f"Current User Query: {raw_query}"
     )
 
     raw = await llm_service.ainvoke_messages(
@@ -102,7 +168,7 @@ async def node_query_analyzer(state: AgentRAGState) -> Dict[str, Any]:
             SystemMessage(content="You are a precise query intent classifier. Output JSON only."),
             HumanMessage(content=prompt),
         ],
-        model=state.get("model"),
+        model=_fast_helper_model(state),
         temperature=0.0,
         max_tokens=300,
     )
@@ -131,9 +197,19 @@ async def node_query_analyzer(state: AgentRAGState) -> Dict[str, Any]:
 async def node_query_rewriter(state: AgentRAGState) -> Dict[str, Any]:
     """NODE 2: Rewrite conversational or unclear queries into self-contained search queries."""
     trace = list(state.get("node_trace", [])) + ["query_rewriter"]
-    history_text = _format_history_snippet(state.get("chat_history", []))
+    chat_history = state.get("chat_history", [])
     retry_count = state.get("retry_count", 0)
-    prev_query = state.get("rewritten_query") or state["query"]
+    raw_query = state["query"].strip()
+
+    # Fast path: skip redundant LLM rewrite on clear standalone first-turn queries
+    if retry_count == 0 and not chat_history and not _PRONOUN_OR_FOLLOWUP_RE.search(raw_query):
+        return {
+            "rewritten_query": raw_query,
+            "node_trace": trace,
+        }
+
+    history_text = _format_history_snippet(chat_history)
+    prev_query = state.get("rewritten_query") or raw_query
 
     retry_hint = ""
     if retry_count > 0:
@@ -148,7 +224,7 @@ async def node_query_rewriter(state: AgentRAGState) -> Dict[str, Any]:
         "Return ONLY the rewritten search query text, nothing else."
         f"{retry_hint}\n\n"
         f"Conversation History:\n{history_text}\n\n"
-        f"Original User Query: {state['query']}\n"
+        f"Original User Query: {raw_query}\n"
         f"Intent: {state.get('intent', 'qa')}"
     )
 
@@ -157,11 +233,11 @@ async def node_query_rewriter(state: AgentRAGState) -> Dict[str, Any]:
             SystemMessage(content="You optimize search queries for vector retrieval."),
             HumanMessage(content=prompt),
         ],
-        model=state.get("model"),
+        model=_fast_helper_model(state),
         temperature=0.1,
         max_tokens=150,
     )
-    cleaned = rewritten.strip().strip('"').strip("'") or state["query"]
+    cleaned = rewritten.strip().strip('"').strip("'") or raw_query
     return {
         "rewritten_query": cleaned,
         "node_trace": trace,
@@ -203,14 +279,14 @@ async def node_relevance_grader(state: AgentRAGState) -> Dict[str, Any]:
             "node_trace": trace,
         }
 
-    context_preview = format_context_for_prompt(chunks[:6])
+    context_preview = format_context_for_prompt(chunks[:8])
     prompt = (
         "Evaluate whether the retrieved document chunks contain useful, relevant evidence "
         "to answer the user's question.\n"
         'Respond with ONLY a valid JSON object: {"grade": "relevant" | "insufficient", "reason": "short note"}\n\n'
         f"User Question: {state['query']}\n"
         f"Intent: {state.get('intent', 'qa')}\n\n"
-        f"Retrieved Chunks:\n{context_preview[:4000]}"
+        f"Retrieved Chunks:\n{context_preview[:12000]}"
     )
 
     raw = await llm_service.ainvoke_messages(
@@ -218,7 +294,7 @@ async def node_relevance_grader(state: AgentRAGState) -> Dict[str, Any]:
             SystemMessage(content="You are a strict retrieval relevance grader. Output JSON only."),
             HumanMessage(content=prompt),
         ],
-        model=state.get("model"),
+        model=_fast_helper_model(state),
         temperature=0.0,
         max_tokens=150,
     )
@@ -365,9 +441,9 @@ async def node_hallucination_checker(state: AgentRAGState) -> Dict[str, Any]:
     prompt = (
         "You are a factual grounding verifier. Check whether the Draft Answer is supported by the Retrieved Sources.\n"
         'Respond with ONLY a valid JSON object: {"status": "grounded" | "unsupported", "reason": "brief explanation"}\n'
-        "Mark 'grounded' if the claims in the answer are supported by the sources (or honestly state uncertainty/gaps). "
-        "Mark 'unsupported' ONLY if the answer invents facts, figures, or citations contradicted by or absent from the sources.\n\n"
-        f"Retrieved Sources:\n{context_text[:5000]}\n\n"
+        "Mark 'grounded' if the claims and summaries in the answer are reasonably supported by or paraphrased from the sources (or honestly state gaps). "
+        "Mark 'unsupported' ONLY if the answer clearly invents facts, figures, or entities contradicted by or absent from ALL sources.\n\n"
+        f"Retrieved Sources:\n{context_text[:16000]}\n\n"
         f"Draft Answer:\n{state.get('draft_answer', '')}"
     )
 
@@ -376,7 +452,7 @@ async def node_hallucination_checker(state: AgentRAGState) -> Dict[str, Any]:
             SystemMessage(content="You verify factual grounding of RAG answers. Output JSON only."),
             HumanMessage(content=prompt),
         ],
-        model=state.get("model"),
+        model=_fast_helper_model(state),
         temperature=0.0,
         max_tokens=150,
     )

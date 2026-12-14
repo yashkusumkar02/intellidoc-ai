@@ -43,38 +43,38 @@ class OpenRouterTransientError(OpenRouterError):
 
 CURATED_MODELS: List[OpenRouterModelInfo] = [
     OpenRouterModelInfo(
-        id="google/gemini-2.5-flash",
-        name="Google: Gemini 2.5 Flash",
-        context_length=1000000,
+        id="google/gemini-3.5-flash-lite",
+        name="Google: Gemini 3.5 Flash Lite (Fastest)",
+        context_length=1048576,
     ),
     OpenRouterModelInfo(
-        id="google/gemini-2.5-pro",
-        name="Google: Gemini 2.5 Pro",
-        context_length=1000000,
+        id="google/gemini-2.5-flash-lite",
+        name="Google: Gemini 2.5 Flash Lite (Ultra-Low Cost)",
+        context_length=1048576,
     ),
     OpenRouterModelInfo(
-        id="openai/gpt-4o-mini",
-        name="OpenAI: GPT-4o Mini",
+        id="google/gemini-3.8-flash",
+        name="Google: Gemini 3.8 Flash",
+        context_length=1048576,
+    ),
+    OpenRouterModelInfo(
+        id="google/gemini-4-hydrogen",
+        name="Google: Gemini 4 Hydrogen",
+        context_length=1048576,
+    ),
+    OpenRouterModelInfo(
+        id="openai/gpt-6.2-astra",
+        name="OpenAI: GPT-6.2 Astra",
         context_length=128000,
     ),
     OpenRouterModelInfo(
-        id="openai/gpt-4o",
-        name="OpenAI: GPT-4o",
-        context_length=128000,
-    ),
-    OpenRouterModelInfo(
-        id="anthropic/claude-3.5-sonnet",
-        name="Anthropic: Claude 3.5 Sonnet",
+        id="anthropic/claude-fable-5.2",
+        name="Anthropic: Claude Fable 5.2",
         context_length=200000,
     ),
     OpenRouterModelInfo(
-        id="meta-llama/llama-3.3-70b-instruct",
-        name="Meta: Llama 3.3 70B Instruct",
-        context_length=131072,
-    ),
-    OpenRouterModelInfo(
-        id="deepseek/deepseek-chat",
-        name="DeepSeek: DeepSeek V3",
+        id="deepseek/deepseek-v4.1-flash-1017",
+        name="DeepSeek: DeepSeek V4.1 Flash",
         context_length=65536,
     ),
 ]
@@ -154,7 +154,7 @@ class LLMService:
                     others: List[OpenRouterModelInfo] = []
                     for item in raw_models:
                         mid = item.get("id")
-                        if not mid:
+                        if not mid or mid.startswith("~") or ":batch" in mid:
                             continue
                         pricing = item.get("pricing") or {}
                         info = OpenRouterModelInfo(

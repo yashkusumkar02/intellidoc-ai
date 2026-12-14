@@ -83,6 +83,7 @@ def isolated_env(tmp_path: Path):
     settings.CHROMA_PERSIST_DIR = str(chroma_dir)
 
     with patch("app.rag.vector_store.get_embedding_service", return_value=fake_embedder), \
+         patch("app.rag.semantic_cache.get_embedding_service", return_value=fake_embedder), \
          patch("app.services.document_service.SessionLocal", TestingSessionLocal), \
          patch("app.api.chat.SessionLocal", TestingSessionLocal):
         yield {

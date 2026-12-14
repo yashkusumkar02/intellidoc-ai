@@ -21,6 +21,7 @@ from app.database.session import get_db
 from app.models.document import Document
 from app.models.knowledge_base import KnowledgeBase
 from app.models.user import User
+from app.rag.semantic_cache import semantic_cache_service
 from app.rag.vector_store import vector_store_service
 from app.schemas.document import (
     DocumentPreviewChunk,
@@ -284,6 +285,7 @@ def delete_document(
     file_path = Path(doc.file_path)
 
     vector_store_service.delete_document_chunks(user_id=current_user.id, document_id=doc.id)
+    semantic_cache_service.invalidate_user(current_user.id)
 
     db.delete(doc)
     db.commit()

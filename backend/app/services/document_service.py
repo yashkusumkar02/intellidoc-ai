@@ -8,6 +8,7 @@ from app.database.session import SessionLocal
 from app.models.document import Document
 from app.models.settings import UserSettings
 from app.rag.document_processor import chunk_sections, extract_sections
+from app.rag.semantic_cache import semantic_cache_service
 from app.rag.vector_store import vector_store_service
 from app.services.activity_service import log_activity
 
@@ -80,6 +81,7 @@ def process_document_sync(
         doc.error_message = None
         db.commit()
         db.refresh(doc)
+        semantic_cache_service.invalidate_user(doc.user_id)
 
         log_activity(
             db,

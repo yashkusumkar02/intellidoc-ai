@@ -9,6 +9,7 @@ from app.database.session import get_db
 from app.models.document import Document
 from app.models.knowledge_base import KnowledgeBase
 from app.models.user import User
+from app.rag.semantic_cache import semantic_cache_service
 from app.rag.vector_store import vector_store_service
 from app.schemas.document import DocumentResponse
 from app.schemas.knowledge_base import (
@@ -241,6 +242,7 @@ def add_documents_to_kb(
             knowledge_base_id=kb.id,
         )
     db.commit()
+    semantic_cache_service.invalidate_user(current_user.id)
     return _serialize_kb(db, kb)
 
 
@@ -282,4 +284,5 @@ def remove_document_from_kb(
         knowledge_base_id=None,
     )
     db.commit()
+    semantic_cache_service.invalidate_user(current_user.id)
     return _serialize_kb(db, kb)

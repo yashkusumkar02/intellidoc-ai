@@ -33,7 +33,7 @@ export const SettingsPage: React.FC = () => {
   const [profileMsg, setProfileMsg] = useState<string | null>(null);
 
   // AI & Retrieval state
-  const [selectedModel, setSelectedModel] = useState("google/gemini-2.5-flash");
+  const [selectedModel, setSelectedModel] = useState("google/gemini-3.5-flash-lite");
   const [ragMode, setRagMode] = useState<"agentic" | "traditional">("agentic");
   const [temperature, setTemperature] = useState(0.2);
   const [maxTokens, setMaxTokens] = useState(2048);

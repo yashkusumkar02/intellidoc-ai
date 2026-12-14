@@ -605,8 +605,22 @@ export const ChatPage: React.FC = () => {
                                     : "Traditional RAG"}
                                 </Badge>
                               )}
-                              {Boolean(msg.metadata?.hallucination_status) && (
+                              {Boolean(msg.metadata?.cache_hit) && (
                                 <Badge variant="success">
+                                  Semantic Cache
+                                  {typeof msg.metadata?.cache_similarity === "number"
+                                    ? ` (${Math.round(Number(msg.metadata.cache_similarity) * 100)}%)`
+                                    : ""}
+                                </Badge>
+                              )}
+                              {Boolean(msg.metadata?.hallucination_status) && (
+                                <Badge
+                                  variant={
+                                    String(msg.metadata.hallucination_status) === "unsupported"
+                                      ? "warning"
+                                      : "success"
+                                  }
+                                >
                                   {String(msg.metadata.hallucination_status)}
                                 </Badge>
                               )}

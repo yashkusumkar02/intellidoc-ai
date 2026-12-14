@@ -9,6 +9,7 @@ venv/
 env/
 .pytest_cache/
 backend/tests/.test_runtime/
+IntelliDoc_AI_Interview_Guide.pdf
 .coverage
 htmlcov/
 

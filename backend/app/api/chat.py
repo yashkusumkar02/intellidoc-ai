@@ -1,4 +1,5 @@
 import json
+import re
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -17,6 +18,11 @@ from app.models.document import Document
 from app.models.knowledge_base import KnowledgeBase
 from app.models.settings import UserSettings
 from app.models.user import User
+from app.rag.semantic_cache import (
+    build_scope_key,
+    compute_corpus_version,
+    semantic_cache_service,
+)
 from app.rag.traditional_rag import run_traditional_rag, stream_traditional_rag
 from app.schemas.chat import (
     ChatRequest,
@@ -176,6 +182,55 @@ def _resolve_chat_context(
     )
 
 
+_FOLLOWUP_RE = re.compile(
+    r"\b(it|its|they|them|their|theirs|this|that|these|those|he|him|his|she|her|hers|above|previous|elaborate|more|continue|details|why|how|yes|no|ok|okay)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_cache_eligible(query: str, history: List[Dict[str, str]], regenerate: bool) -> bool:
+    if regenerate:
+        return False
+    if not history:
+        return True
+    return not _FOLLOWUP_RE.search(query)
+
+
+def _persist_assistant_message(
+    db: Session,
+    user_id: int,
+    conv_id: int,
+    rag_mode: str,
+    query_text: str,
+    answer: str,
+    citations: List[Dict[str, Any]],
+    metadata: Dict[str, Any],
+) -> Message:
+    conv_row = db.query(Conversation).filter(Conversation.id == conv_id).first()
+    assistant_msg = Message(
+        conversation_id=conv_id,
+        role="assistant",
+        content=answer,
+        citations_json=json.dumps(citations),
+        metadata_json=json.dumps(metadata),
+    )
+    db.add(assistant_msg)
+    if conv_row:
+        conv_row.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(assistant_msg)
+    cache_tag = " [CACHE HIT]" if metadata.get("cache_hit") else ""
+    log_activity(
+        db,
+        user_id=user_id,
+        action="question_asked",
+        resource_type="conversation",
+        resource_id=conv_id,
+        details=f"Asked via {rag_mode.upper()} RAG{cache_tag}: '{query_text[:80]}'",
+    )
+    return assistant_msg
+
+
 @router.post("", response_model=ChatResponse)
 @limiter.limit("30/minute")
 async def chat_endpoint(
@@ -184,7 +239,7 @@ async def chat_endpoint(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Execute Traditional or Agentic RAG query and persist conversation messages."""
+    """Execute Traditional or Agentic RAG query (with semantic cache) and persist messages."""
     (
         conv,
         history,
@@ -197,7 +252,7 @@ async def chat_endpoint(
         doc_ids,
     ) = _resolve_chat_context(db, current_user, payload)
 
-    # Persist user message (unless regenerating the immediately preceding user turn)
+    query_text = payload.query.strip()
     if payload.regenerate and conv.messages and conv.messages[-1].role == "user":
         user_msg = conv.messages[-1]
         history = history[:-1]
@@ -205,59 +260,76 @@ async def chat_endpoint(
         user_msg = Message(
             conversation_id=conv.id,
             role="user",
-            content=payload.query.strip(),
+            content=query_text,
         )
         db.add(user_msg)
         db.commit()
         db.refresh(user_msg)
 
-    try:
-        if rag_mode == "traditional":
-            rag_result = await run_traditional_rag(
-                query=payload.query.strip(),
-                user_id=current_user.id,
-                chat_history=history,
-                knowledge_base_id=kb_id,
-                document_ids=doc_ids,
-                top_k=top_k,
-                model=model,
-                temperature=temperature,
-                max_tokens=max_tokens,
-            )
-        else:
-            rag_result = await run_agentic_rag(
-                query=payload.query.strip(),
-                user_id=current_user.id,
-                chat_history=history,
-                knowledge_base_id=kb_id,
-                document_ids=doc_ids,
-                top_k=top_k,
-                model=model,
-                temperature=temperature,
-                max_tokens=max_tokens,
-            )
-    except OpenRouterError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    scope_key = build_scope_key(kb_id, doc_ids, rag_mode)
+    corpus_version = compute_corpus_version(db, current_user.id, kb_id, doc_ids)
+    cache_eligible = _is_cache_eligible(query_text, history, payload.regenerate)
 
-    assistant_msg = Message(
-        conversation_id=conv.id,
-        role="assistant",
-        content=rag_result["answer"],
-        citations_json=json.dumps(rag_result.get("citations", [])),
-        metadata_json=json.dumps(rag_result.get("metadata", {})),
-    )
-    conv.updated_at = datetime.now(timezone.utc)
-    db.add(assistant_msg)
-    db.commit()
-    db.refresh(assistant_msg)
+    rag_result: Optional[Dict[str, Any]] = None
+    if cache_eligible:
+        rag_result = semantic_cache_service.lookup(
+            query=query_text,
+            user_id=current_user.id,
+            scope_key=scope_key,
+            corpus_version=corpus_version,
+            model=model,
+        )
 
-    log_activity(
-        db,
+    if rag_result is None:
+        try:
+            if rag_mode == "traditional":
+                rag_result = await run_traditional_rag(
+                    query=query_text,
+                    user_id=current_user.id,
+                    chat_history=history,
+                    knowledge_base_id=kb_id,
+                    document_ids=doc_ids,
+                    top_k=top_k,
+                    model=model,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                )
+            else:
+                rag_result = await run_agentic_rag(
+                    query=query_text,
+                    user_id=current_user.id,
+                    chat_history=history,
+                    knowledge_base_id=kb_id,
+                    document_ids=doc_ids,
+                    top_k=top_k,
+                    model=model,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                )
+        except OpenRouterError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message)
+
+        if cache_eligible:
+            semantic_cache_service.store(
+                query=query_text,
+                user_id=current_user.id,
+                scope_key=scope_key,
+                corpus_version=corpus_version,
+                model=model,
+                answer=rag_result["answer"],
+                citations=rag_result.get("citations", []),
+                metadata=rag_result.get("metadata", {}),
+            )
+
+    assistant_msg = _persist_assistant_message(
+        db=db,
         user_id=current_user.id,
-        action="question_asked",
-        resource_type="conversation",
-        resource_id=conv.id,
-        details=f"Asked via {rag_mode.upper()} RAG: '{payload.query.strip()[:80]}'",
+        conv_id=conv.id,
+        rag_mode=rag_mode,
+        query_text=query_text,
+        answer=rag_result["answer"],
+        citations=rag_result.get("citations", []),
+        metadata=rag_result.get("metadata", {}),
     )
 
     return ChatResponse(
@@ -275,7 +347,7 @@ async def chat_stream_endpoint(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Stream RAG status updates, verified citations, and answer tokens via Server-Sent Events."""
+    """Stream RAG status updates (or instant semantic cache hits), citations, and tokens via SSE."""
     (
         conv,
         history,
@@ -288,6 +360,7 @@ async def chat_stream_endpoint(
         doc_ids,
     ) = _resolve_chat_context(db, current_user, payload)
 
+    query_text = payload.query.strip()
     if payload.regenerate and conv.messages and conv.messages[-1].role == "user":
         user_msg = conv.messages[-1]
         history = history[:-1]
@@ -295,7 +368,7 @@ async def chat_stream_endpoint(
         user_msg = Message(
             conversation_id=conv.id,
             role="user",
-            content=payload.query.strip(),
+            content=query_text,
         )
         db.add(user_msg)
         db.commit()
@@ -304,15 +377,57 @@ async def chat_stream_endpoint(
     conv_id = conv.id
     user_id = current_user.id
     user_msg_serialized = _serialize_message(user_msg).model_dump(mode="json")
-    query_text = payload.query.strip()
+    scope_key = build_scope_key(kb_id, doc_ids, rag_mode)
+    corpus_version = compute_corpus_version(db, user_id, kb_id, doc_ids)
+    cache_eligible = _is_cache_eligible(query_text, history, payload.regenerate)
+
+    cached_hit = (
+        semantic_cache_service.lookup(
+            query=query_text,
+            user_id=user_id,
+            scope_key=scope_key,
+            corpus_version=corpus_version,
+            model=model,
+        )
+        if cache_eligible
+        else None
+    )
 
     async def event_generator():
         yield f"data: {json.dumps({'type': 'init', 'conversation_id': conv_id, 'user_message': user_msg_serialized})}\n\n"
         try:
+            if cached_hit is not None:
+                pct = int(round(cached_hit["similarity"] * 100))
+                yield f"data: {json.dumps({'type': 'status', 'node': 'semantic_cache', 'message': f'Semantic cache hit ({pct}% similarity) — serving instant response...'})}\n\n"
+                yield f"data: {json.dumps({'type': 'citations', 'citations': cached_hit['citations']})}\n\n"
+                yield f"data: {json.dumps({'type': 'token', 'token': cached_hit['answer']})}\n\n"
+
+                persist_db = SessionLocal()
+                try:
+                    assistant_msg = _persist_assistant_message(
+                        db=persist_db,
+                        user_id=user_id,
+                        conv_id=conv_id,
+                        rag_mode=rag_mode,
+                        query_text=query_text,
+                        answer=cached_hit["answer"],
+                        citations=cached_hit["citations"],
+                        metadata=cached_hit["metadata"],
+                    )
+                    done_event = {
+                        "type": "done",
+                        "answer": cached_hit["answer"],
+                        "citations": cached_hit["citations"],
+                        "metadata": cached_hit["metadata"],
+                        "assistant_message": _serialize_message(assistant_msg).model_dump(mode="json"),
+                    }
+                finally:
+                    persist_db.close()
+
+                yield f"data: {json.dumps(done_event)}\n\n"
+                return
+
             stream_fn = stream_traditional_rag if rag_mode == "traditional" else stream_agentic_rag
-            final_answer = ""
-            final_citations: List[Dict[str, Any]] = []
-            final_metadata: Dict[str, Any] = {}
 
             async for event in stream_fn(
                 query=query_text,
@@ -329,29 +444,28 @@ async def chat_stream_endpoint(
                     final_answer = event.get("answer", "")
                     final_citations = event.get("citations", [])
                     final_metadata = event.get("metadata", {})
-                    # Persist assistant message in fresh session
+                    if cache_eligible:
+                        semantic_cache_service.store(
+                            query=query_text,
+                            user_id=user_id,
+                            scope_key=scope_key,
+                            corpus_version=corpus_version,
+                            model=model,
+                            answer=final_answer,
+                            citations=final_citations,
+                            metadata=final_metadata,
+                        )
                     persist_db = SessionLocal()
                     try:
-                        conv_row = persist_db.query(Conversation).filter(Conversation.id == conv_id).first()
-                        assistant_msg = Message(
-                            conversation_id=conv_id,
-                            role="assistant",
-                            content=final_answer,
-                            citations_json=json.dumps(final_citations),
-                            metadata_json=json.dumps(final_metadata),
-                        )
-                        persist_db.add(assistant_msg)
-                        if conv_row:
-                            conv_row.updated_at = datetime.now(timezone.utc)
-                        persist_db.commit()
-                        persist_db.refresh(assistant_msg)
-                        log_activity(
-                            persist_db,
+                        assistant_msg = _persist_assistant_message(
+                            db=persist_db,
                             user_id=user_id,
-                            action="question_asked",
-                            resource_type="conversation",
-                            resource_id=conv_id,
-                            details=f"Asked via {rag_mode.upper()} RAG: '{query_text[:80]}'",
+                            conv_id=conv_id,
+                            rag_mode=rag_mode,
+                            query_text=query_text,
+                            answer=final_answer,
+                            citations=final_citations,
+                            metadata=final_metadata,
                         )
                         event["assistant_message"] = _serialize_message(assistant_msg).model_dump(mode="json")
                     finally:

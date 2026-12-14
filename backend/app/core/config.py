@@ -15,9 +15,14 @@ class Settings(BaseSettings):
     # OpenRouter Configuration
     OPENROUTER_API_KEY: str = ""
     OPENROUTER_BASE_URL: str = "https://openrouter.ai/api/v1"
-    OPENROUTER_MODEL: str = "google/gemini-2.5-flash"
+    OPENROUTER_MODEL: str = "google/gemini-3.5-flash-lite"
+    OPENROUTER_FAST_MODEL: str = "google/gemini-3.5-flash-lite"
     OPENROUTER_TIMEOUT_SECONDS: int = 60
     OPENROUTER_MAX_RETRIES: int = 3
+
+    # Semantic Cache
+    SEMANTIC_CACHE_ENABLED: bool = True
+    SEMANTIC_CACHE_THRESHOLD: float = 0.78
 
     # Local Hugging Face Embeddings
     EMBEDDING_MODEL: str = "sentence-transformers/all-MiniLM-L6-v2"

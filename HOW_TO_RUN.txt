@@ -1,0 +1,79 @@
+========================================================================
+INTELLIDOC AI - HOW TO RUN FRONTEND & BACKEND (WINDOWS POWERSHELL)
+========================================================================
+
+Project Folder:
+  C:\Users\deeep\.gemini\antigravity\scratch\intellidoc-ai
+
+------------------------------------------------------------------------
+STEP 1: CONFIGURE OPENROUTER API KEY (REQUIRED FOR AI CHAT)
+------------------------------------------------------------------------
+1. Open the file:
+     backend\.env
+   (If it does not exist, copy .env.example to backend\.env)
+
+2. Replace the placeholder with your real OpenRouter API key:
+     OPENROUTER_API_KEY=sk-or-v1-your-actual-key-here
+
+3. Save the file. (Restart the backend server if it is already running.)
+
+------------------------------------------------------------------------
+STEP 2: START THE BACKEND (TERMINAL 1)
+------------------------------------------------------------------------
+Open a PowerShell terminal and run:
+
+  cd C:\Users\deeep\.gemini\antigravity\scratch\intellidoc-ai\backend
+  .\.venv\Scripts\Activate.ps1
+  uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+
+(If packages are not installed yet in a fresh clone, run:
+  python -m venv .venv
+  .\.venv\Scripts\Activate.ps1
+  pip install -r requirements.txt
+)
+
+Verify Backend:
+  - API Health Check: http://127.0.0.1:8000/api/health
+  - Swagger API Docs: http://127.0.0.1:8000/docs
+
+------------------------------------------------------------------------
+STEP 3: START THE FRONTEND (TERMINAL 2)
+------------------------------------------------------------------------
+Open a SECOND PowerShell terminal and run:
+
+  cd C:\Users\deeep\.gemini\antigravity\scratch\intellidoc-ai\frontend
+  npm run dev
+
+(If node_modules is missing in a fresh clone, run `npm install` first.)
+
+Open the App in Your Browser:
+  http://localhost:5173
+
+------------------------------------------------------------------------
+HOW TO STOP THE SERVERS
+------------------------------------------------------------------------
+Press Ctrl + C inside each PowerShell terminal.
+
+------------------------------------------------------------------------
+HOW TO RUN AUTOMATED TESTS
+------------------------------------------------------------------------
+Backend tests (pytest):
+  cd C:\Users\deeep\.gemini\antigravity\scratch\intellidoc-ai\backend
+  .\.venv\Scripts\pytest.exe -v
+
+Frontend build & tests (vitest):
+  cd C:\Users\deeep\.gemini\antigravity\scratch\intellidoc-ai\frontend
+  npm run build
+  npm test
+
+------------------------------------------------------------------------
+OPTIONAL: RUN EVERYTHING WITH DOCKER
+------------------------------------------------------------------------
+Make sure backend\.env is configured, then from the project root run:
+
+  cd C:\Users\deeep\.gemini\antigravity\scratch\intellidoc-ai
+  docker compose up --build
+
+  - Frontend: http://localhost:5173
+  - Backend:  http://localhost:8000
+========================================================================

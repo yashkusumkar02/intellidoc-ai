@@ -136,7 +136,7 @@ copy .env.example backend\.env
 ```env
 OPENROUTER_API_KEY=sk-or-v1-your-actual-key
 OPENROUTER_BASE_URL=https://openrouter.ai/api/v1
-OPENROUTER_MODEL=google/gemini-2.5-flash
+OPENROUTER_MODEL=google/gemini-3.8-flash
 
 EMBEDDING_MODEL=sentence-transformers/all-MiniLM-L6-v2
 DATABASE_URL=sqlite:///./intellidoc.db
